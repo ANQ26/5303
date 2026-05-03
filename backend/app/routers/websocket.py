@@ -1,16 +1,32 @@
 """
-WebSocket实时通信路由
-WebSocket Real-time Communication Routes
+WebSocket实时通信路由 (增强版)
+WebSocket Real-time Communication Routes (Enhanced)
+
+新增功能:
+- JWT Token 认证
+- 连接限流
+- 详细日志
+- 输入内容安全校验
+- 更清晰的错误信息
 """
 
 import json
 import base64
+import uuid
 from datetime import datetime
 from typing import Dict, Set, Optional
-from fastapi import APIRouter, WebSocket, WebSocketDisconnect, Depends, Query
+from fastapi import (
+    APIRouter,
+    WebSocket,
+    WebSocketDisconnect,
+    Depends,
+    Query,
+    status
+)
 from fastapi.responses import HTMLResponse
 import asyncio
 
+from backend.app.config import settings
 from backend.app.models import (
     WebSocketMessage,
     WebSocketResponse,
@@ -21,10 +37,33 @@ from backend.app.models import (
 from backend.app.services import (
     expression_analyzer,
     voice_emotion_analyzer,
-    session_manager
+    session_manager,
+    rate_limiter,
+    app_logger,
+    security_validator,
+    auth_service,
+    ErrorCode
 )
 
 router = APIRouter(tags=["WebSocket"])
+
+
+def validate_token(token: str) -> Optional[dict]:
+    """验证WebSocket连接的Token"""
+    try:
+        token = token.replace("Bearer ", "").strip()
+        user = auth_service.get_user_from_token(token)
+        if user:
+            return {
+                "id": str(user.id),
+                "username": user.username,
+                "email": user.email,
+                "role": user.role.value
+            }
+        return None
+    except Exception as e:
+        app_logger.log_warning(f"WebSocket Token验证失败: {str(e)}")
+        return None
 
 
 class ConnectionManager:
@@ -33,13 +72,25 @@ class ConnectionManager:
     def __init__(self):
         self.active_connections: Dict[str, WebSocket] = {}
         self.session_mappings: Dict[str, str] = {}
+        self.user_mappings: Dict[str, dict] = {}
+        self.connection_counts: Dict[str, int] = {}
         self._lock = asyncio.Lock()
     
-    async def connect(self, websocket: WebSocket, client_id: str):
+    async def connect(
+        self,
+        websocket: WebSocket,
+        client_id: str,
+        user: Optional[dict] = None
+    ) -> bool:
         """接受连接"""
         await websocket.accept()
         async with self._lock:
             self.active_connections[client_id] = websocket
+            if user:
+                self.user_mappings[client_id] = user
+                user_id = user["id"]
+                self.connection_counts[user_id] = self.connection_counts.get(user_id, 0) + 1
+        return True
     
     async def disconnect(self, client_id: str):
         """断开连接"""
@@ -47,8 +98,14 @@ class ConnectionManager:
             if client_id in self.active_connections:
                 del self.active_connections[client_id]
             if client_id in self.session_mappings:
-                session_id = self.session_mappings[client_id]
                 del self.session_mappings[client_id]
+            if client_id in self.user_mappings:
+                user_id = self.user_mappings[client_id]["id"]
+                if user_id in self.connection_counts:
+                    self.connection_counts[user_id] -= 1
+                    if self.connection_counts[user_id] <= 0:
+                        del self.connection_counts[user_id]
+                del self.user_mappings[client_id]
     
     async def bind_session(self, client_id: str, session_id: str):
         """绑定客户端到会话"""
@@ -59,6 +116,16 @@ class ConnectionManager:
         """获取客户端绑定的会话ID"""
         async with self._lock:
             return self.session_mappings.get(client_id)
+    
+    async def get_user(self, client_id: str) -> Optional[dict]:
+        """获取客户端关联的用户信息"""
+        async with self._lock:
+            return self.user_mappings.get(client_id)
+    
+    async def get_connection_count(self, user_id: str) -> int:
+        """获取用户的连接数"""
+        async with self._lock:
+            return self.connection_counts.get(user_id, 0)
     
     async def send_message(self, client_id: str, message: dict):
         """发送消息到指定客户端"""
@@ -80,6 +147,10 @@ class ConnectionManager:
 
 
 manager = ConnectionManager()
+
+MAX_CONNECTIONS_PER_USER = 10
+MAX_FRAME_SIZE_MB = 5
+MAX_AUDIO_SIZE_MB = 10
 
 
 def _serialize_state(state: MultiModalState) -> dict:
@@ -117,11 +188,15 @@ def _serialize_state(state: MultiModalState) -> dict:
 @router.websocket("/ws")
 async def websocket_endpoint(
     websocket: WebSocket,
-    client_id: str = Query(...),
-    session_id: Optional[str] = Query(None)
+    client_id: str = Query(..., description="客户端ID"),
+    session_id: Optional[str] = Query(None, description="会话ID"),
+    token: Optional[str] = Query(None, description="JWT认证Token")
 ):
     """
     WebSocket实时通信端点
+    
+    权限: 需要JWT认证
+    限流: 单用户最多10个连接
     
     支持的消息类型:
     - "frame": 图像帧数据，用于表情分析
@@ -136,13 +211,64 @@ async def websocket_endpoint(
     - "state": 多模态状态更新
     - "error": 错误信息
     """
-    await manager.connect(websocket, client_id)
+    request_id = str(uuid.uuid4())
+    
+    user = None
+    if token:
+        user = validate_token(token)
+    
+    if not user:
+        await websocket.accept()
+        await websocket.send_json({
+            "type": "error",
+            "data": {
+                "code": ErrorCode.AUTHENTICATION_FAILED.code,
+                "message": "认证失败：无效的Token",
+                "request_id": request_id
+            }
+        })
+        await websocket.close(code=status.WS_1008_POLICY_VIOLATION)
+        app_logger.log_warning(
+            "WebSocket连接被拒绝：无效Token",
+            {"client_id": client_id, "request_id": request_id}
+        )
+        return
+    
+    connection_count = await manager.get_connection_count(user["id"])
+    if connection_count >= MAX_CONNECTIONS_PER_USER:
+        await websocket.accept()
+        await websocket.send_json({
+            "type": "error",
+            "data": {
+                "code": ErrorCode.RATE_LIMIT_EXCEEDED.code,
+                "message": f"连接数超出限制，最多允许 {MAX_CONNECTIONS_PER_USER} 个连接",
+                "request_id": request_id
+            }
+        })
+        await websocket.close(code=status.WS_1008_POLICY_VIOLATION)
+        app_logger.log_warning(
+            f"WebSocket连接被拒绝：连接数超出限制 ({connection_count}/{MAX_CONNECTIONS_PER_USER})",
+            {"user_id": user["id"], "username": user["username"], "request_id": request_id}
+        )
+        return
+    
+    await manager.connect(websocket, client_id, user)
+    
+    app_logger.log_info(
+        f"用户 {user['username']} WebSocket连接成功",
+        {
+            "client_id": client_id,
+            "user_id": user["id"],
+            "request_id": request_id,
+            "connection_count": connection_count + 1
+        }
+    )
     
     try:
         if session_id:
             await manager.bind_session(client_id, session_id)
         else:
-            session_id = await session_manager.create_session()
+            session_id = await session_manager.create_session(user["id"])
             await manager.bind_session(client_id, session_id)
         
         await manager.send_message(client_id, {
@@ -150,20 +276,30 @@ async def websocket_endpoint(
             "data": {
                 "client_id": client_id,
                 "session_id": session_id,
-                "timestamp": datetime.now().isoformat()
+                "user": {
+                    "id": user["id"],
+                    "username": user["username"],
+                    "role": user["role"]
+                },
+                "timestamp": datetime.now().isoformat(),
+                "request_id": request_id
             }
         })
         
         while True:
             try:
+                ping_interval = getattr(settings, 'WEBSOCKET_PING_INTERVAL', 30)
                 data = await asyncio.wait_for(
                     websocket.receive_json(),
-                    timeout=settings.WEBSOCKET_PING_INTERVAL
+                    timeout=ping_interval
                 )
             except asyncio.TimeoutError:
                 await manager.send_message(client_id, {
                     "type": "ping",
-                    "data": {"timestamp": datetime.now().isoformat()}
+                    "data": {
+                        "timestamp": datetime.now().isoformat(),
+                        "request_id": str(uuid.uuid4())
+                    }
                 })
                 continue
             
@@ -173,60 +309,149 @@ async def websocket_endpoint(
             if message_type == "ping":
                 await manager.send_message(client_id, {
                     "type": "pong",
-                    "data": {"timestamp": datetime.now().isoformat()}
+                    "data": {
+                        "timestamp": datetime.now().isoformat(),
+                        "request_id": str(uuid.uuid4())
+                    }
                 })
             
             elif message_type == "frame":
-                await _handle_frame_message(client_id, session_id, message_data)
+                await _handle_frame_message(client_id, session_id, message_data, user)
             
             elif message_type == "audio":
-                await _handle_audio_message(client_id, session_id, message_data)
+                await _handle_audio_message(client_id, session_id, message_data, user)
             
             elif message_type == "state":
-                await _handle_state_request(client_id, session_id)
+                await _handle_state_request(client_id, session_id, user)
             
             elif message_type == "bind_session":
                 new_session_id = message_data.get("session_id")
                 if new_session_id:
-                    await manager.bind_session(client_id, new_session_id)
-                    session_id = new_session_id
-                    await manager.send_message(client_id, {
-                        "type": "session_bound",
-                        "data": {"session_id": session_id}
-                    })
+                    session = await session_manager.get_session(new_session_id)
+                    if session:
+                        await manager.bind_session(client_id, new_session_id)
+                        session_id = new_session_id
+                        await manager.send_message(client_id, {
+                            "type": "session_bound",
+                            "data": {
+                                "session_id": session_id,
+                                "request_id": str(uuid.uuid4())
+                            }
+                        })
+                    else:
+                        await manager.send_message(client_id, {
+                            "type": "error",
+                            "data": {
+                                "code": ErrorCode.SESSION_NOT_FOUND.code,
+                                "message": "会话不存在或已过期",
+                                "request_id": str(uuid.uuid4())
+                            }
+                        })
             
             else:
                 await manager.send_message(client_id, {
                     "type": "error",
-                    "data": {"message": f"未知的消息类型: {message_type}"}
+                    "data": {
+                        "code": ErrorCode.INVALID_INPUT.code,
+                        "message": f"未知的消息类型: {message_type}",
+                        "request_id": str(uuid.uuid4())
+                    }
                 })
     
     except WebSocketDisconnect:
+        app_logger.log_info(
+            f"用户 {user['username']} WebSocket断开连接",
+            {"client_id": client_id, "user_id": user["id"]}
+        )
         await manager.disconnect(client_id)
     
     except Exception as e:
+        app_logger.log_error(
+            ErrorCode.WEBSOCKET_ERROR,
+            f"WebSocket错误: {str(e)}",
+            {"client_id": client_id, "user_id": user["id"]},
+            exception=e
+        )
         try:
             await manager.send_message(client_id, {
                 "type": "error",
-                "data": {"message": str(e)}
+                "data": {
+                    "code": ErrorCode.WEBSOCKET_ERROR.code,
+                    "message": "连接错误",
+                    "request_id": request_id
+                }
             })
         except:
             pass
         await manager.disconnect(client_id)
 
 
-async def _handle_frame_message(client_id: str, session_id: str, data: dict):
+async def _handle_frame_message(
+    client_id: str,
+    session_id: str,
+    data: dict,
+    user: dict
+):
     """处理图像帧消息"""
+    req_id = str(uuid.uuid4())
     try:
         frame_b64 = data.get("frame", "")
         if not frame_b64:
             await manager.send_message(client_id, {
                 "type": "error",
-                "data": {"message": "缺少图像帧数据"}
+                "data": {
+                    "code": ErrorCode.INVALID_INPUT.code,
+                    "message": "缺少图像帧数据",
+                    "request_id": req_id
+                }
             })
             return
         
-        result = expression_analyzer.analyze_base64_frame(frame_b64)
+        try:
+            frame_bytes = base64.b64decode(frame_b64)
+        except Exception as e:
+            await manager.send_message(client_id, {
+                "type": "error",
+                "data": {
+                    "code": ErrorCode.INVALID_INPUT.code,
+                    "message": "图像格式错误",
+                    "request_id": req_id
+                }
+            })
+            return
+        
+        size_result = security_validator.validate_file_size(
+            len(frame_bytes),
+            max_size_mb=MAX_FRAME_SIZE_MB
+        )
+        if not size_result.valid:
+            await manager.send_message(client_id, {
+                "type": "error",
+                "data": {
+                    "code": ErrorCode.FILE_TOO_LARGE.code,
+                    "message": f"图像过大，最大允许 {MAX_FRAME_SIZE_MB}MB",
+                    "request_id": req_id
+                }
+            })
+            return
+        
+        allowed, limit_info = rate_limiter.check_user_rate_limit(
+            user["id"],
+            "user_heavy"
+        )
+        if not allowed:
+            await manager.send_message(client_id, {
+                "type": "error",
+                "data": {
+                    "code": ErrorCode.RATE_LIMIT_EXCEEDED.code,
+                    "message": "请求过于频繁，请稍后再试",
+                    "request_id": req_id,
+                    "limit_info": limit_info
+                }
+            })
+            return
+        
+        result = expression_analyzer.analyze_frame(frame_bytes)
         
         response_data = result.model_dump()
         response_data["timestamp"] = response_data["timestamp"].isoformat()
@@ -241,7 +466,8 @@ async def _handle_frame_message(client_id: str, session_id: str, data: dict):
             "type": "analysis",
             "data": {
                 "type": "facial",
-                "result": response_data
+                "result": response_data,
+                "request_id": req_id
             }
         })
         
@@ -256,24 +482,85 @@ async def _handle_frame_message(client_id: str, session_id: str, data: dict):
                     })
     
     except Exception as e:
+        app_logger.log_warning(
+            f"帧分析错误: {str(e)}",
+            {"client_id": client_id, "user_id": user["id"]}
+        )
         await manager.send_message(client_id, {
             "type": "error",
-            "data": {"message": f"帧分析错误: {str(e)}"}
+            "data": {
+                "code": ErrorCode.FACE_ANALYSIS_ERROR.code,
+                "message": "帧分析错误",
+                "request_id": req_id
+            }
         })
 
 
-async def _handle_audio_message(client_id: str, session_id: str, data: dict):
+async def _handle_audio_message(
+    client_id: str,
+    session_id: str,
+    data: dict,
+    user: dict
+):
     """处理音频消息"""
+    req_id = str(uuid.uuid4())
     try:
         audio_b64 = data.get("audio", "")
         if not audio_b64:
             await manager.send_message(client_id, {
                 "type": "error",
-                "data": {"message": "缺少音频数据"}
+                "data": {
+                    "code": ErrorCode.INVALID_INPUT.code,
+                    "message": "缺少音频数据",
+                    "request_id": req_id
+                }
             })
             return
         
-        result = voice_emotion_analyzer.analyze_base64_audio(audio_b64)
+        try:
+            audio_bytes = base64.b64decode(audio_b64)
+        except Exception as e:
+            await manager.send_message(client_id, {
+                "type": "error",
+                "data": {
+                    "code": ErrorCode.INVALID_INPUT.code,
+                    "message": "音频格式错误",
+                    "request_id": req_id
+                }
+            })
+            return
+        
+        size_result = security_validator.validate_file_size(
+            len(audio_bytes),
+            max_size_mb=MAX_AUDIO_SIZE_MB
+        )
+        if not size_result.valid:
+            await manager.send_message(client_id, {
+                "type": "error",
+                "data": {
+                    "code": ErrorCode.FILE_TOO_LARGE.code,
+                    "message": f"音频过大，最大允许 {MAX_AUDIO_SIZE_MB}MB",
+                    "request_id": req_id
+                }
+            })
+            return
+        
+        allowed, limit_info = rate_limiter.check_user_rate_limit(
+            user["id"],
+            "user_heavy"
+        )
+        if not allowed:
+            await manager.send_message(client_id, {
+                "type": "error",
+                "data": {
+                    "code": ErrorCode.RATE_LIMIT_EXCEEDED.code,
+                    "message": "请求过于频繁，请稍后再试",
+                    "request_id": req_id
+                }
+            })
+            return
+        
+        result = voice_emotion_analyzer.analyze_audio(audio_bytes)
         
         response_data = result.model_dump()
         response_data["timestamp"] = response_data["timestamp"].isoformat()
@@ -288,7 +575,8 @@ async def _handle_audio_message(client_id: str, session_id: str, data: dict):
             "type": "analysis",
             "data": {
                 "type": "voice",
-                "result": response_data
+                "result": response_data,
+                "request_id": req_id
             }
         })
         
@@ -303,18 +591,43 @@ async def _handle_audio_message(client_id: str, session_id: str, data: dict):
                     })
     
     except Exception as e:
+        app_logger.log_warning(
+            f"音频分析错误: {str(e)}",
+            {"client_id": client_id, "user_id": user["id"]}
+        )
         await manager.send_message(client_id, {
             "type": "error",
-            "data": {"message": f"音频分析错误: {str(e)}"}
+            "data": {
+                "code": ErrorCode.VOICE_ANALYSIS_ERROR.code,
+                "message": "音频分析错误",
+                "request_id": req_id
+            }
         })
 
 
-async def _handle_state_request(client_id: str, session_id: str):
+async def _handle_state_request(client_id: str, session_id: str, user: dict):
     """处理状态请求"""
+    req_id = str(uuid.uuid4())
     if not session_id:
         await manager.send_message(client_id, {
             "type": "error",
-            "data": {"message": "未绑定会话"}
+            "data": {
+                "code": ErrorCode.SESSION_NOT_FOUND.code,
+                "message": "未绑定会话",
+                "request_id": req_id
+            }
+        })
+        return
+    
+    session = await session_manager.get_session(session_id)
+    if not session:
+        await manager.send_message(client_id, {
+            "type": "error",
+            "data": {
+                "code": ErrorCode.SESSION_NOT_FOUND.code,
+                "message": "会话不存在或已过期",
+                "request_id": req_id
+            }
         })
         return
     
@@ -325,7 +638,8 @@ async def _handle_state_request(client_id: str, session_id: str):
         "type": "state",
         "data": {
             "current": _serialize_state(state) if state else None,
-            "stats": stats
+            "stats": stats,
+            "request_id": req_id
         }
     })
 
@@ -345,10 +659,15 @@ async def websocket_debug():
             .sent { background: #e3f2fd; }
             .received { background: #f5f5f5; }
             input, button { padding: 8px; margin: 5px 0; }
+            .error { color: #d32f2f; font-weight: bold; }
         </style>
     </head>
     <body>
         <h1>WebSocket 调试</h1>
+        <div>
+            <label>Token: </label>
+            <input type="text" id="tokenInput" placeholder="输入JWT Token" style="width: 70%;">
+        </div>
         <div>
             <button id="connectBtn">连接</button>
             <button id="disconnectBtn" disabled>断开</button>
@@ -356,7 +675,7 @@ async def websocket_debug():
         </div>
         <div id="messages"></div>
         <div>
-            <input type="text" id="messageInput" placeholder="输入消息..." style="width: 70%;">
+            <input type="text" id="messageInput" placeholder="输入消息 (JSON格式)..." style="width: 70%;">
             <button id="sendBtn" disabled>发送</button>
         </div>
         
@@ -368,20 +687,30 @@ async def websocket_debug():
             const statusEl = document.getElementById('status');
             const messagesEl = document.getElementById('messages');
             const inputEl = document.getElementById('messageInput');
+            const tokenInput = document.getElementById('tokenInput');
             
             const clientId = 'debug_' + Math.random().toString(36).substr(2, 9);
             
-            function addMessage(text, isSent) {
+            function addMessage(text, isSent, isError) {
                 const div = document.createElement('div');
-                div.className = 'message ' + (isSent ? 'sent' : 'received');
+                div.className = 'message ' + (isSent ? 'sent' : 'received') + (isError ? ' error' : '');
                 div.textContent = text;
                 messagesEl.appendChild(div);
                 messagesEl.scrollTop = messagesEl.scrollHeight;
             }
             
             connectBtn.onclick = () => {
+                const token = tokenInput.value;
+                if (!token) {
+                    addMessage('请输入Token', false, true);
+                    return;
+                }
+                
                 const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-                const url = protocol + '//' + window.location.host + '/ws?client_id=' + clientId;
+                let url = protocol + '//' + window.location.host + '/ws?client_id=' + clientId;
+                if (token) {
+                    url += '&token=' + encodeURIComponent(token);
+                }
                 ws = new WebSocket(url);
                 
                 ws.onopen = () => {
@@ -394,19 +723,19 @@ async def websocket_debug():
                 
                 ws.onmessage = (event) => {
                     const data = JSON.parse(event.data);
-                    addMessage('收到: ' + JSON.stringify(data), false);
+                    addMessage('收到: ' + JSON.stringify(data), false, data.type === 'error');
                 };
                 
-                ws.onclose = () => {
-                    statusEl.textContent = '已断开';
+                ws.onclose = (event) => {
+                    statusEl.textContent = '已断开 (code: ' + event.code + ')';
                     connectBtn.disabled = false;
                     disconnectBtn.disabled = true;
                     sendBtn.disabled = true;
-                    addMessage('连接已断开', false);
+                    addMessage('连接已断开 (code: ' + event.code + ')', false, true);
                 };
                 
                 ws.onerror = (error) => {
-                    addMessage('错误: ' + error, false);
+                    addMessage('错误: ' + error, false, true);
                 };
             };
             
@@ -424,7 +753,7 @@ async def websocket_debug():
                     addMessage('发送: ' + text, true);
                     inputEl.value = '';
                 } catch (e) {
-                    addMessage('JSON格式错误', false);
+                    addMessage('JSON格式错误', false, true);
                 }
             };
             
