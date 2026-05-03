@@ -1,0 +1,146 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+:root {
+  --theme-bg: #f8fafc;
+  --theme-surface: #ffffff;
+  --theme-primary: #3b82f6;
+  --theme-text: #1e293b;
+  --theme-text-secondary: #64748b;
+  --theme-border: #e2e8f0;
+}
+
+body {
+  margin: 0;
+  padding: 0;
+  font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', 'Roboto', 'Oxygen',
+    'Ubuntu', 'Cantarell', 'Fira Sans', 'Droid Sans', 'Helvetica Neue',
+    sans-serif;
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+  background-color: var(--theme-bg);
+  color: var(--theme-text);
+  transition: background-color 0.3s ease, color 0.3s ease;
+}
+
+.theme-default {
+  --theme-bg: #f8fafc;
+  --theme-surface: #ffffff;
+  --theme-primary: #3b82f6;
+  --theme-text: #1e293b;
+  --theme-text-secondary: #64748b;
+  --theme-border: #e2e8f0;
+}
+
+.theme-calming {
+  --theme-bg: #f0fdf4;
+  --theme-surface: #ffffff;
+  --theme-primary: #22c55e;
+  --theme-text: #14532d;
+  --theme-text-secondary: #166534;
+  --theme-border: #bbf7d0;
+}
+
+.theme-energizing {
+  --theme-bg: #fff7ed;
+  --theme-surface: #ffffff;
+  --theme-primary: #f97316;
+  --theme-text: #7c2d12;
+  --theme-text-secondary: #9a3412;
+  --theme-border: #fed7aa;
+}
+
+.theme-focused {
+  --theme-bg: #eff6ff;
+  --theme-surface: #ffffff;
+  --theme-primary: #6366f1;
+  --theme-text: #1e1b4b;
+  --theme-text-secondary: #312e81;
+  --theme-border: #c7d2fe;
+}
+
+/* 自定义滚动条 */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: var(--theme-border);
+  border-radius: 3px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: var(--theme-text-secondary);
+}
+
+/* 消息气泡动画 */
+@keyframes messageIn {
+  from {
+    opacity: 0;
+    transform: translateY(10px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+.message-bubble {
+  animation: messageIn 0.3s ease-out;
+}
+
+/* 打字指示器 */
+@keyframes typing {
+  0%, 60%, 100% {
+    transform: translateY(0);
+  }
+  30% {
+    transform: translateY(-5px);
+  }
+}
+
+.typing-dot {
+  animation: typing 1.4s infinite;
+}
+
+.typing-dot:nth-child(2) {
+  animation-delay: 0.2s;
+}
+
+.typing-dot:nth-child(3) {
+  animation-delay: 0.4s;
+}
+
+/* 摄像头状态指示器 */
+@keyframes pulse-ring {
+  0% {
+    transform: scale(0.8);
+    opacity: 1;
+  }
+  100% {
+    transform: scale(1.3);
+    opacity: 0;
+  }
+}
+
+.recording-indicator::before {
+  content: '';
+  position: absolute;
+  inset: -4px;
+  border-radius: 50%;
+  background: rgba(239, 68, 68, 0.3);
+  animation: pulse-ring 1.5s infinite;
+}
+
+/* 情绪图表 */
+.chart-container {
+  position: relative;
+  width: 100%;
+  height: 150px;
+}
