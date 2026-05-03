@@ -216,3 +216,45 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# ========================================
+# 项目特定忽略规则
+# ========================================
+
+# 后端虚拟环境
+backend/venv/
+backend/.venv/
+
+# 前端依赖
+frontend/node_modules/
+frontend/.vite/
+frontend/dist/
+frontend/.env.local
+frontend/.env.development.local
+frontend/.env.test.local
+frontend/.env.production.local
+
+# 数据目录（向量数据库、知识库等）
+data/chroma/
+data/*.db
+data/*.sqlite
+
+# 日志文件
+logs/
+*.log
+
+# 媒体文件
+*.mp4
+*.webm
+*.wav
+*.mp3
+
+# IDE 配置
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# OS 文件
+.DS_Store
+Thumbs.db

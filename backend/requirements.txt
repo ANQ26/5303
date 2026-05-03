@@ -1,0 +1,43 @@
+# 情绪感知型自适应学习伴侣系统 - 后端依赖
+# Emotion-Aware Adaptive Learning Companion System - Backend Dependencies
+
+# Web框架
+fastapi>=0.104.0
+uvicorn[standard]>=0.24.0
+pydantic>=2.5.0
+pydantic-settings>=2.1.0
+python-multipart>=0.0.6
+
+# 认证与安全
+python-jose[cryptography]>=3.3.0
+passlib[bcrypt]>=1.7.4
+
+# 表情识别
+opencv-python>=4.8.0
+mediapipe>=0.10.0
+numpy>=1.24.0
+
+# 语音情绪识别
+librosa>=0.10.0
+soundfile>=0.12.0
+
+# RAG与向量数据库
+langchain>=0.1.0
+langchain-community>=0.0.10
+langchain-openai>=0.0.2
+chromadb>=0.4.0
+pypdf>=3.17.0
+python-docx>=0.8.11
+unstructured>=0.10.0
+
+# LLM
+openai>=1.6.0
+
+# 定时任务
+schedule>=1.2.0
+
+# 文件操作
+aiofiles>=23.2.0
+
+# 日期时间
+python-dateutil>=2.8.0
